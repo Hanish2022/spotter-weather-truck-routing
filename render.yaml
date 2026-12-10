@@ -1,0 +1,13 @@
+# Single-service deploy: Django serves the API and the built React app.
+services:
+  - type: web
+    name: weather-truck-routing
+    runtime: python
+    rootDir: backend
+    buildCommand: "cd ../frontend && npm install && npm run build && cd ../backend && pip install -r requirements.txt"
+    startCommand: "gunicorn config.wsgi:application --bind 0.0.0.0:$PORT --workers 2 --timeout 60"
+    envVars:
+      - key: DJANGO_DEBUG
+        value: "0"
+      - key: DJANGO_SECRET_KEY
+        generateValue: true
