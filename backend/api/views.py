@@ -55,6 +55,11 @@ def plan(request):
         departure = _parse_departure(payload["departure"])
         load_lb = float(payload.get("load_lb", 0))
         spacing = float(payload.get("spacing_miles", 25))
+        client_weather = payload.get("weather")
+        if client_weather is not None and (
+            not isinstance(client_weather, list) or len(client_weather) > 2000
+        ):
+            raise ValueError("weather must be a list of at most 2000 locations.")
         if spacing not in ALLOWED_SPACING:
             raise ValueError("spacing_miles must be one of 10, 25, 50.")
         if not 0 <= load_lb <= MAX_LOAD_LB:
@@ -117,7 +122,14 @@ def plan(request):
     )
     try:
         weather = services.fetch_hourly_weather(
-            checkpoint_points + heat_points, departure, weather_end
+            checkpoint_points + heat_points, departure, weather_end,
+            client_weather=client_weather,
+        )
+    except services.WeatherNeeded as need:
+        # 202 (not an error, keeps the console clean): the browser fetches these cells from Open-Meteo on its own
+        # IP/quota and re-posts the plan with them (see frontend api.js).
+        return JsonResponse(
+            {"need_weather": {"cells": need.cells, "params": need.params}}, status=202
         )
     except requests.RequestException as exc:
         rate_limited = getattr(exc.response, "status_code", None) == 429

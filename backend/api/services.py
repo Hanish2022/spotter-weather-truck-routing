@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -271,33 +272,76 @@ WEATHER_TTL = 20 * 60  # seconds; forecasts update hourly
 _WEATHER_CACHE: dict = {}
 
 
+class WeatherNeeded(Exception):
+    """Open-Meteo refused the server (429: free quota is per IP, and hosted
+    free tiers share IPs). Carries what the browser should fetch instead."""
+
+    def __init__(self, cells: list, params: dict):
+        super().__init__("weather needed from client")
+        self.cells, self.params = cells, params
+
+
+def weather_params(start: datetime, end: datetime) -> dict:
+    """Open-Meteo query (minus coordinates); also sent to the browser fallback."""
+    return {
+        "hourly": "wind_speed_10m,rain,showers,snowfall",
+        "wind_speed_unit": "mph",
+        "precipitation_unit": "inch",
+        "start_date": start.date().isoformat(),
+        "end_date": end.date().isoformat(),
+        "timezone": "UTC",
+    }
+
+
+_HOUR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:00$")
+
+
+def _num(v) -> float:
+    if v is None:
+        return 0.0
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v < 1000:
+        raise ValueError("bad weather value")
+    return float(v)
+
+
+def parse_hourly(h: dict) -> dict:
+    """Open-Meteo ``hourly`` block -> {hour_iso: (wind_mph, rain_in_hr, snow_in_hr)}.
+    Rain is rain + showers; ``precipitation`` is not used because it also
+    contains snowfall's water equivalent. Strict, since the browser fallback
+    sends this block back to us."""
+    cols = [h["time"], h["wind_speed_10m"], h["rain"], h["showers"], h["snowfall"]]
+    if any(not isinstance(c, list) or len(c) != len(cols[0]) for c in cols) or len(cols[0]) > 24 * 20:
+        raise ValueError("bad hourly block")
+    out = {}
+    for t, wind, rain, showers, snow in zip(*cols):
+        if not isinstance(t, str) or not _HOUR_RE.match(t):
+            raise ValueError("bad hour")
+        out[t] = (_num(wind), _num(rain) + _num(showers), _num(snow))
+    return out
+
+
 def fetch_hourly_weather(
-    points: list[tuple[float, float]], start: datetime, end: datetime
+    points: list[tuple[float, float]], start: datetime, end: datetime,
+    client_weather: list | None = None,
 ) -> list[dict]:
     """Hourly weather for many points in batched multi-location calls.
 
     Returns one dict per point: {hour_iso: (wind_mph, rain_in_hr, snow_in_hr)}.
-    Open-Meteo returns spec units directly (mph, inches). Rain is
-    rain + showers; ``precipitation`` is not used because it also contains
-    snowfall's water equivalent. Snowfall is snow depth (inches) over the
-    preceding hour.
+    Open-Meteo returns spec units directly (mph, inches); snowfall is snow
+    depth over the preceding hour. ``client_weather`` is the browser
+    fallback's [{lat, lng, hourly}] for the cells WeatherNeeded asked for.
     """
-    start_date = start.date().isoformat()
-    end_date = end.date().isoformat()
+    params = weather_params(start, end)
+    dates = (params["start_date"], params["end_date"])
     chunk = 40  # keeps URL length and upstream load reasonable
 
     def fetch(batch):
         resp = requests.get(
             f"{OPEN_METEO_BASE}/v1/forecast",
             params={
+                **params,
                 "latitude": ",".join(str(p[0]) for p in batch),
                 "longitude": ",".join(str(p[1]) for p in batch),
-                "hourly": "wind_speed_10m,rain,showers,snowfall",
-                "wind_speed_unit": "mph",
-                "precipitation_unit": "inch",
-                "start_date": start_date,
-                "end_date": end_date,
-                "timezone": "UTC",
             },
             headers={"User-Agent": USER_AGENT},
             timeout=TIMEOUT,
@@ -305,34 +349,38 @@ def fetch_hourly_weather(
         resp.raise_for_status()
         payload = resp.json()
         locations = payload if isinstance(payload, list) else [payload]
-        out = []
-        for loc in locations:
-            h = loc["hourly"]
-            out.append(
-                {
-                    t: (wind or 0.0, (rain or 0.0) + (showers or 0.0), snow or 0.0)
-                    for t, wind, rain, showers, snow in zip(
-                        h["time"], h["wind_speed_10m"], h["rain"], h["showers"], h["snowfall"]
-                    )
-                }
-            )
-        return out
+        return [parse_hourly(loc["hourly"]) for loc in locations]
 
     # Open-Meteo bills each location against a 600/min free quota and its
     # model grid is ~0.1°, so snap to 0.1° cells, dedup, and cache per cell.
     cells = [(round(lat, 1), round(lng, 1)) for lat, lng in points]
+    unique = list(dict.fromkeys(cells))
     now = time.monotonic()
-    missing = list(dict.fromkeys(
-        c for c in cells
-        if (c, start_date, end_date) not in _WEATHER_CACHE
-        or now - _WEATHER_CACHE[(c, start_date, end_date)][0] > WEATHER_TTL
-    ))
+    wanted = set(unique)
+    for entry in client_weather or []:
+        try:
+            cell = (round(float(entry["lat"]), 1), round(float(entry["lng"]), 1))
+            if cell in wanted:
+                _WEATHER_CACHE[(cell, *dates)] = (now, parse_hourly(entry["hourly"]))
+        except (KeyError, TypeError, ValueError):
+            continue  # ignore malformed entries; still-missing cells are re-requested
+    missing = [
+        c for c in unique
+        if (c, *dates) not in _WEATHER_CACHE or now - _WEATHER_CACHE[(c, *dates)][0] > WEATHER_TTL
+    ]
     batches = [missing[i : i + chunk] for i in range(0, len(missing), chunk)]
-    with ThreadPoolExecutor(max_workers=4) as pool:  # map() keeps batch order
-        fetched = [by_hour for result in pool.map(fetch, batches) for by_hour in result]
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:  # map() keeps batch order
+            fetched = [by_hour for result in pool.map(fetch, batches) for by_hour in result]
+    except requests.HTTPError as exc:
+        if exc.response is not None and exc.response.status_code == 429 and client_weather is None:
+            # Ask for every cell, not just the missing ones: the retry may land
+            # on another worker process with a different cache.
+            raise WeatherNeeded([list(c) for c in unique], params) from exc
+        raise
     for cell, by_hour in zip(missing, fetched):
-        _WEATHER_CACHE[(cell, start_date, end_date)] = (now, by_hour)
-    return [_WEATHER_CACHE[(c, start_date, end_date)][1] for c in cells]
+        _WEATHER_CACHE[(cell, *dates)] = (now, by_hour)
+    return [_WEATHER_CACHE[(c, *dates)][1] for c in cells]
 
 
 def weather_at(by_hour: dict, when: datetime) -> tuple[float, float, float]:

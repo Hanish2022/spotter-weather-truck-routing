@@ -195,3 +195,48 @@ class WeatherCacheTests(SimpleTestCase):
         self.assertEqual(get.call_args.kwargs["params"]["latitude"], "41.0")
         self.assertEqual(out[0], out[1])
         self.assertAlmostEqual(out[0]["2026-01-01T00:00"][1], 0.15)
+
+
+class ClientWeatherFallbackTests(SimpleTestCase):
+    HOURLY = {"time": ["2026-01-01T00:00"], "wind_speed_10m": [30],
+              "rain": [0.1], "showers": [0.05], "snowfall": [0]}
+
+    def setUp(self):
+        from . import services
+        self.services = services
+        services._WEATHER_CACHE.clear()
+
+    def test_429_asks_client_for_every_cell(self):
+        from datetime import datetime, timezone
+        from unittest import mock
+
+        import requests
+
+        resp = mock.Mock(status_code=429)
+        resp.raise_for_status.side_effect = requests.HTTPError(response=resp)
+        t = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        with mock.patch.object(self.services.requests, "get", return_value=resp):
+            with self.assertRaises(self.services.WeatherNeeded) as ctx:
+                self.services.fetch_hourly_weather([(41.01, -87.02), (42.0, -88.0)], t, t)
+        self.assertEqual(ctx.exception.cells, [[41.0, -87.0], [42.0, -88.0]])
+        self.assertEqual(ctx.exception.params["start_date"], "2026-01-01")
+
+    def test_client_weather_is_used_without_upstream_call(self):
+        from datetime import datetime, timezone
+        from unittest import mock
+
+        t = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        client = [{"lat": 41.0, "lng": -87.0, "hourly": self.HOURLY},
+                  {"lat": 10.0, "lng": 10.0, "hourly": self.HOURLY}]  # not requested: ignored
+        with mock.patch.object(self.services.requests, "get") as get:
+            out = self.services.fetch_hourly_weather([(41.01, -87.02)], t, t, client_weather=client)
+        get.assert_not_called()
+        self.assertAlmostEqual(out[0]["2026-01-01T00:00"][1], 0.15)
+        self.assertNotIn(((10.0, 10.0), "2026-01-01", "2026-01-01"), self.services._WEATHER_CACHE)
+
+    def test_malformed_client_weather_rejected(self):
+        bad = [dict(self.HOURLY, rain=["x"]), dict(self.HOURLY, time=["nope"]),
+               dict(self.HOURLY, wind_speed_10m=[1, 2]), dict(self.HOURLY, snowfall=[float("inf")])]
+        for hourly in bad:
+            with self.assertRaises(ValueError):
+                self.services.parse_hourly(hourly)

@@ -1,12 +1,41 @@
 const API_BASE = import.meta.env.VITE_API_URL || '';
 
-export async function fetchPlan(payload) {
+async function postPlan(payload) {
   const res = await fetch(`${API_BASE}/api/plan`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
-  const data = await res.json().catch(() => ({}));
+  return { res, data: await res.json().catch(() => ({})) };
+}
+
+// Open-Meteo's free quota is per IP and hosted free tiers share IPs, so when
+// the server is rate-limited (202 need_weather) the browser fetches the same
+// forecast on its own quota and the server scores it as usual.
+async function fetchWeatherInBrowser({ cells, params }) {
+  const batches = [];
+  for (let i = 0; i < cells.length; i += 40) batches.push(cells.slice(i, i + 40));
+  const results = await Promise.all(batches.map(async (batch) => {
+    const query = new URLSearchParams({
+      ...params,
+      latitude: batch.map((c) => c[0]).join(','),
+      longitude: batch.map((c) => c[1]).join(','),
+    });
+    const res = await fetch(`https://api.open-meteo.com/v1/forecast?${query}`);
+    if (!res.ok) throw new Error('Weather service (Open-Meteo) is busy right now — please retry in a minute.');
+    const body = await res.json();
+    const locations = Array.isArray(body) ? body : [body];
+    return batch.map(([lat, lng], i) => ({ lat, lng, hourly: locations[i].hourly }));
+  }));
+  return results.flat();
+}
+
+export async function fetchPlan(payload) {
+  let { res, data } = await postPlan(payload);
+  if (res.status === 202 && data.need_weather) {
+    const weather = await fetchWeatherInBrowser(data.need_weather);
+    ({ res, data } = await postPlan({ ...payload, weather }));
+  }
   if (!res.ok) {
     throw new Error(data.error || `Request failed (${res.status}). Is the backend running?`);
   }
