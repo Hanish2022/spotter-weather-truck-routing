@@ -216,6 +216,7 @@ export default function App() {
             <p>Safest route for your load, using the forecast at the hour you reach each checkpoint.</p>
           </div>
         </div>
+        <a className="contact" href="mailto:hanishbansal12@gmail.com">Built by Hanish Bansal · hanishbansal12@gmail.com</a>
         <div className="legend" aria-label="Route risk legend">
           {Object.entries(RISK_COLORS).map(([label, color]) => (
             <span key={label}><i style={{ background: color }} />{label}</span>

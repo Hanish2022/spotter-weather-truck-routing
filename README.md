@@ -1,5 +1,7 @@
 # Weather-Aware Truck Routing
 
+**Author:** Hanish Bansal — [hanishbansal12@gmail.com](mailto:hanishbansal12@gmail.com)
+
 A React + Django web app that helps a truck driver choose the safest route
 based on weather, load weight, and travel time. Enter an origin, destination,
 departure time, and load; the app generates three route options, samples the

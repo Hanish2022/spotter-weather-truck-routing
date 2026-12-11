@@ -29,6 +29,8 @@ body {
 }
 .header h1 { margin: 0; font-size: 18px; letter-spacing: -0.01em; }
 .header p { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
+.contact { margin-left: auto; color: var(--muted); font-size: 12.5px; text-decoration: none; }
+.contact:hover { color: #fff; text-decoration: underline; }
 .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12.5px; color: var(--muted); }
 .legend span { display: inline-flex; align-items: center; gap: 6px; }
 .legend i { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
