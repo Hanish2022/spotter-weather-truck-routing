@@ -24,11 +24,14 @@ const HEAT_RADIUS_KM = 18;
 // (with minOpacity ~0) so the rendered heat value tracks the forecast intensity
 // (measured: all-Low corridor, median 0.15, renders in the green/blue band).
 const HEAT_WEIGHT = 0.6;
-const PLAY_STEP_MS = 280;
+// Slider moves in quarter hours so the truck glides; heat frames are hourly.
+const SLIDER_STEP = 0.25;
+const PLAY_STEP_MS = 120; // ~2 forecast hours per second
 const FOCUS_ZOOM = 10;
 
-const FADED_STYLE = { color: '#98a2b3', weight: 4, opacity: 0.9, dashArray: '7 7' };
-const CASING_STYLE = { color: '#1e3a8a', weight: 10, opacity: 0.35, dashArray: null };
+const FADED_STYLE = { color: '#98a2b3', weight: 4, opacity: 0.75, dashArray: null };
+// White halo under the selected route's risk colours (reads cleanly on the light basemap).
+const CASING_STYLE = { color: '#ffffff', weight: 11, opacity: 1, dashArray: null };
 
 function popupHtml(cp) {
   return `<div class="cp-popup">
@@ -37,6 +40,37 @@ function popupHtml(cp) {
     <span>Wind ${cp.wind_mph} mph</span>
     <span>Rain ${cp.rain_in_hr} in/hr · Snow ${cp.snow_in_hr} in/hr</span>
   </div>`;
+}
+
+const TRUCK_SVG = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"
+  stroke-linecap="round" stroke-linejoin="round"><path d="M2 6.5h11v9.5H2z"/><path d="M13 9.5h4.5l3.5 3.5v3H13z"/>
+  <circle cx="6.5" cy="17.5" r="1.8" fill="currentColor"/><circle cx="17" cy="17.5" r="1.8" fill="currentColor"/></svg>`;
+
+// Where the truck is at time t (ms) on a route, interpolated between checkpoint
+// ETAs (each checkpoint's weather is sampled at exactly that ETA).
+export function truckAt(route, t) {
+  const cps = route.checkpoints;
+  const times = cps.map((cp) => Date.parse(cp.eta));
+  if (t <= times[0]) return { lat: cps[0].lat, lng: cps[0].lng, mile: 0, cp: cps[0], state: 'departing' };
+  const last = cps.length - 1;
+  if (t >= times[last]) return { lat: cps[last].lat, lng: cps[last].lng, mile: cps[last].distance_miles, cp: cps[last], state: 'arrived' };
+  let i = 0;
+  while (times[i + 1] <= t) i += 1;
+  const f = (t - times[i]) / (times[i + 1] - times[i]);
+  const lerp = (a, b) => a + f * (b - a);
+  return {
+    lat: lerp(cps[i].lat, cps[i + 1].lat),
+    lng: lerp(cps[i].lng, cps[i + 1].lng),
+    mile: lerp(cps[i].distance_miles, cps[i + 1].distance_miles),
+    cp: f < 0.5 ? cps[i] : cps[i + 1],
+    state: 'en route',
+  };
+}
+
+function fmtOffset(h) {
+  const whole = Math.floor(h);
+  const m = Math.round((h - whole) * 60);
+  return m ? `+${whole}h ${m}m` : `+${whole}h`;
 }
 
 // Place each route's label (in screen pixels, after the map is fitted) where it
@@ -74,12 +108,13 @@ function riskSegments(route) {
   }));
 }
 
-export default function MapView({ plan, selectedId, onSelectRoute, focus, loading }) {
+export default function MapView({ plan, selectedId, hoverId, onSelectRoute, focus, loading }) {
   const containerRef = useRef(null);
   const mapRef = useRef(null);
   const planLayersRef = useRef(null); // { lines, dots, labels } keyed by route id
   const cpMarkersRef = useRef([]); // selected route's checkpoint markers, by index
   const heatRef = useRef(null);
+  const truckRef = useRef(null);
 
   const [showHeat, setShowHeat] = useState(true);
   const [hour, setHour] = useState(0);
@@ -137,8 +172,8 @@ export default function MapView({ plan, selectedId, onSelectRoute, focus, loadin
         .addTo(group);
 
       layers.dots[route.id] = L.layerGroup(route.checkpoints.map((cp) => L.circleMarker([cp.lat, cp.lng], {
-        renderer: map.cpRenderer, interactive: false, radius: 3,
-        stroke: false, fillColor: RISK_COLORS[cp.risk], fillOpacity: 0.6,
+        renderer: map.cpRenderer, interactive: false, radius: 2.5,
+        stroke: false, fillColor: RISK_COLORS[cp.risk], fillOpacity: 0.45,
       })));
 
       const text = `${route.label.replace(/^Route\s+/, '')}${route.recommended ? ' ★' : ''} · ` +
@@ -194,6 +229,19 @@ export default function MapView({ plan, selectedId, onSelectRoute, focus, loadin
     return () => overlay.remove();
   }, [plan, selectedId]);
 
+  // Hovering a route card previews that route on the map.
+  useEffect(() => {
+    const layers = planLayersRef.current;
+    if (!plan || !layers) return;
+    plan.routes.forEach(({ id }) => {
+      if (id === selectedId) return;
+      layers.lines[id].setStyle(id === hoverId
+        ? { color: '#475467', weight: 6, opacity: 1, dashArray: null }
+        : FADED_STYLE);
+      if (id === hoverId) layers.lines[id].bringToFront();
+    });
+  }, [plan, selectedId, hoverId]);
+
   // Checkpoint table row → fly to the checkpoint and open its popup.
   useEffect(() => {
     const marker = focus && cpMarkersRef.current[focus.index];
@@ -241,30 +289,66 @@ export default function MapView({ plan, selectedId, onSelectRoute, focus, loadin
     if (showHeat) heat.addTo(mapRef.current); else heat.remove();
   }, [showHeat]);
 
+  const frame = Math.floor(hour);
   useEffect(() => {
-    heatRef.current?.setLatLngs(heatFrames[hour] || []);
-  }, [hour, heatFrames]);
+    heatRef.current?.setLatLngs(heatFrames[frame] || []);
+  }, [frame, heatFrames]);
+
+  // The selected route's truck, positioned at departure + slider hour.
+  const selected = plan && (plan.routes.find((r) => r.id === selectedId) || plan.routes[0]);
+  const truck = selected && truckAt(selected, Date.parse(plan.heatmap.start) + hour * 3600e3);
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!truck) return undefined;
+    if (!truckRef.current) {
+      truckRef.current = L.marker([truck.lat, truck.lng], {
+        icon: L.divIcon({ className: 'truck-pin', iconSize: [34, 34], html: TRUCK_SVG }),
+        zIndexOffset: 2000, keyboard: false, interactive: false,
+      }).addTo(map);
+    } else {
+      truckRef.current.setLatLng([truck.lat, truck.lng]);
+    }
+    return undefined;
+  }, [plan, truck?.lat, truck?.lng]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => () => { truckRef.current?.remove(); truckRef.current = null; }, [plan]);
 
   // Playback: steady tick that loops back to +0h.
   useEffect(() => {
     if (!playing) return undefined;
-    const timer = setInterval(() => setHour((h) => (h + 1) % heatFrames.length), PLAY_STEP_MS);
+    const timer = setInterval(() => setHour((h) => (h + SLIDER_STEP > heatFrames.length - 1 ? 0 : h + SLIDER_STEP)), PLAY_STEP_MS);
     return () => clearInterval(timer);
   }, [playing, heatFrames.length]);
 
   const hours = plan?.heatmap.hours ?? 48;
   const heatTime = plan && fmtDateTime(new Date(Date.parse(plan.heatmap.start) + hour * 3600e3));
-  const heatDisabled = !plan || !showHeat;
+  const heatDisabled = !plan;
+  const arrivePct = selected ? Math.min(100, (selected.duration_hours / hours) * 100) : null;
 
   return (
     <div className="map-wrap">
       <div className="map-frame">
         <div ref={containerRef} className="map" aria-label="Route map" />
-        {plan && showHeat && (
-          <div className="map-overlay heat-key">
-            <div className="heat-key-time"><b>+{hour}h</b> {heatTime}</div>
-            <div className="heat-key-bar" style={{ background: HEAT_CSS }} />
-            <div className="heat-key-labels"><span>Calm</span><span>Severe</span></div>
+        {plan && (
+          <div className="map-overlay heat-key" aria-live="polite">
+            <div className="heat-key-time"><b>{fmtOffset(hour)}</b> {heatTime}</div>
+            {truck && (
+              <div className="truck-status">
+                <span className="truck-dot" aria-hidden="true" dangerouslySetInnerHTML={{ __html: TRUCK_SVG }} />
+                <div>
+                  <strong>{selected.label} · {truck.state === 'en route' ? `mile ${Math.round(truck.mile)}` : truck.state}</strong>
+                  <span>
+                    Near mile {truck.cp.distance_miles}: wind {truck.cp.wind_mph} mph · rain {truck.cp.rain_in_hr} in/h
+                    {' · '}<em className={`risk-text risk-${truck.cp.risk.toLowerCase().replace(/\s+/g, '-')}`}>{truck.cp.risk}</em>
+                  </span>
+                </div>
+              </div>
+            )}
+            {showHeat && (
+              <>
+                <div className="heat-key-bar" style={{ background: HEAT_CSS }} />
+                <div className="heat-key-labels"><span>Calm</span><span>Weather severity</span><span>Severe</span></div>
+              </>
+            )}
           </div>
         )}
         {loading && (
@@ -285,16 +369,26 @@ export default function MapView({ plan, selectedId, onSelectRoute, focus, loadin
           type="button" className="play" disabled={heatDisabled}
           aria-pressed={playing} onClick={() => setPlaying((p) => !p)}
         >
-          {playing ? 'Pause' : 'Play'}
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true">
+            {playing ? <path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z" /> : <path d="M8 5.5v13l11-6.5z" />}
+          </svg>
+          {playing ? 'Pause' : 'Play trip'}
         </button>
-        <input
-          type="range" min="0" max={hours} step="1" value={hour}
-          disabled={heatDisabled}
-          onChange={(e) => { setPlaying(false); setHour(Number(e.target.value)); }}
-          aria-label="Forecast hour"
-          aria-valuetext={heatTime ? `+${hour} hours, ${heatTime}` : undefined}
-        />
-        <span className="heat-time">+{hour}h of {hours}h</span>
+        <div className="slider-wrap">
+          <input
+            type="range" min="0" max={hours} step={SLIDER_STEP} value={hour}
+            disabled={heatDisabled}
+            onChange={(e) => { setPlaying(false); setHour(Number(e.target.value)); }}
+            aria-label="Forecast time after departure"
+            aria-valuetext={heatTime ? `${fmtOffset(hour)}, ${heatTime}` : undefined}
+          />
+          {arrivePct != null && (
+            <span className="arrive-mark" style={{ left: `${arrivePct}%` }} title={`${selected.label} arrives ${fmtOffset(selected.duration_hours)}`}>
+              Arrive
+            </span>
+          )}
+        </div>
+        <span className="heat-time">{fmtOffset(hour)} / {hours}h</span>
       </div>
       </div>
     </div>

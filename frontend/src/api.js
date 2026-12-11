@@ -30,11 +30,31 @@ async function fetchWeatherInBrowser({ cells, params }) {
   return results.flat();
 }
 
+// Same idea for geocoding: Nominatim blocks busy shared hosting IPs.
+async function geocodeInBrowser(place) {
+  const query = new URLSearchParams({ q: place, format: 'jsonv2', limit: '1' });
+  const res = await fetch(`https://nominatim.openstreetmap.org/search?${query}`);
+  const results = res.ok ? await res.json() : [];
+  if (!results.length) throw new Error(`Could not find a location for '${place}'.`);
+  return { name: results[0].display_name, coords: { lat: Number(results[0].lat), lng: Number(results[0].lon) } };
+}
+
 export async function fetchPlan(payload) {
-  let { res, data } = await postPlan(payload);
+  let body = payload;
+  let { res, data } = await postPlan(body);
+  // Each fallback runs at most once: geocoding first, then weather.
+  if (res.status === 202 && data.need_geocode) {
+    body = { ...body };
+    for (const field of data.need_geocode.fields) {
+      const { name, coords } = await geocodeInBrowser(body[field]);
+      body[field] = name;
+      body[`${field}_coords`] = coords;
+    }
+    ({ res, data } = await postPlan(body));
+  }
   if (res.status === 202 && data.need_weather) {
     const weather = await fetchWeatherInBrowser(data.need_weather);
-    ({ res, data } = await postPlan({ ...payload, weather }));
+    ({ res, data } = await postPlan({ ...body, weather }));
   }
   if (!res.ok) {
     throw new Error(data.error || `Request failed (${res.status}). Is the backend running?`);
