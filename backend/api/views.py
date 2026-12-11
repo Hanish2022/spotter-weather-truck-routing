@@ -33,12 +33,11 @@ def _parse_departure(raw: str) -> datetime:
 
 def _resolve_place(payload: dict, field: str) -> dict:
     coords = payload.get(f"{field}_coords")
-    if coords and "lat" in coords and "lng" in coords:
-        return {
-            "name": payload.get(field) or f"{coords['lat']}, {coords['lng']}",
-            "lat": float(coords["lat"]),
-            "lng": float(coords["lng"]),
-        }
+    if isinstance(coords, dict) and "lat" in coords and "lng" in coords:
+        lat, lng = float(coords["lat"]), float(coords["lng"])
+        if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+            raise ValueError(f"'{field}_coords' is out of range.")
+        return {"name": str(payload.get(field) or f"{lat}, {lng}")[:200], "lat": lat, "lng": lng}
     place = (payload.get(field) or "").strip()
     if not place:
         raise ValueError(f"'{field}' is required.")
@@ -74,6 +73,10 @@ def plan(request):
                 "Departure is beyond the 16-day weather forecast window; "
                 "pick a date within the next two weeks."
             )
+    except services.GeocodeUnavailable:
+        # 202: the browser geocodes these on its own IP and re-posts *_coords.
+        fields = [f for f in ("origin", "destination") if not payload.get(f"{f}_coords")]
+        return JsonResponse({"need_geocode": {"fields": fields}}, status=202)
     except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
         return JsonResponse({"error": str(exc)}, status=400)
     except services.UpstreamError as exc:

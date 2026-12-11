@@ -19,7 +19,7 @@ import requests
 OSRM_BASE = os.environ.get("OSRM_BASE_URL", "https://router.project-osrm.org")
 NOMINATIM_BASE = os.environ.get("NOMINATIM_BASE_URL", "https://nominatim.openstreetmap.org")
 OPEN_METEO_BASE = os.environ.get("OPEN_METEO_BASE_URL", "https://api.open-meteo.com")
-USER_AGENT = "SpotterAssessment-WeatherTruckRouting/1.0 (coding assessment)"
+USER_AGENT = "spotter-weather-truck-routing/1.0 (+https://github.com/Hanish2022/spotter-weather-truck-routing)"
 TIMEOUT = 20
 
 MILES_PER_METER = 1 / 1609.344
@@ -30,16 +30,24 @@ class UpstreamError(Exception):
 
 
 # ---------------------------------------------------------------- geocoding
+class GeocodeUnavailable(Exception):
+    """Nominatim refused or failed (it blocks busy shared hosting IPs); the
+    browser geocodes instead and re-posts coordinates."""
+
+
 @lru_cache(maxsize=256)
 def geocode(place: str) -> dict:
-    resp = requests.get(
-        f"{NOMINATIM_BASE}/search",
-        params={"q": place, "format": "jsonv2", "limit": 1},
-        headers={"User-Agent": USER_AGENT},
-        timeout=TIMEOUT,
-    )
-    resp.raise_for_status()
-    results = resp.json()
+    try:
+        resp = requests.get(
+            f"{NOMINATIM_BASE}/search",
+            params={"q": place, "format": "jsonv2", "limit": 1},
+            headers={"User-Agent": USER_AGENT},
+            timeout=TIMEOUT,
+        )
+        resp.raise_for_status()
+        results = resp.json()  # a block page is HTML, so this can fail too
+    except (requests.RequestException, ValueError) as exc:
+        raise GeocodeUnavailable(place) from exc
     if not results:
         raise UpstreamError(f"Could not find a location for '{place}'.")
     top = results[0]

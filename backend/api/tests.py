@@ -240,3 +240,35 @@ class ClientWeatherFallbackTests(SimpleTestCase):
         for hourly in bad:
             with self.assertRaises(ValueError):
                 self.services.parse_hourly(hourly)
+
+
+class GeocodeFallbackTests(SimpleTestCase):
+    def test_blocked_geocoder_asks_browser_for_coords(self):
+        import json
+        from unittest import mock
+
+        from django.test import Client
+
+        from . import services
+
+        services.geocode.cache_clear()
+        blocked = mock.Mock(status_code=200)
+        blocked.json.side_effect = ValueError("Expecting value")  # HTML block page
+        body = {"origin": "Chicago, IL", "destination": "St. Louis, MO",
+                "destination_coords": {"lat": 38.63, "lng": -90.2},
+                "departure": "2026-01-01T00:00:00Z", "load_lb": 1000, "spacing_miles": 25}
+        with mock.patch.object(services.requests, "get", return_value=blocked):
+            resp = Client().post("/api/plan", json.dumps(body), content_type="application/json")
+        self.assertEqual(resp.status_code, 202)
+        self.assertEqual(resp.json(), {"need_geocode": {"fields": ["origin"]}})
+
+    def test_client_coords_validated(self):
+        import json
+
+        from django.test import Client
+
+        body = {"origin": "a", "origin_coords": {"lat": 123, "lng": 0},
+                "destination": "b", "destination_coords": {"lat": 1, "lng": 1},
+                "departure": "2026-01-01T00:00:00Z", "spacing_miles": 25}
+        resp = Client().post("/api/plan", json.dumps(body), content_type="application/json")
+        self.assertEqual(resp.status_code, 400)
