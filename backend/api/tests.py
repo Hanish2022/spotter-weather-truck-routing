@@ -1,8 +1,12 @@
 """Unit tests for the spec's risk thresholds, load rules, and the route
 recommendation preference order. Run: python manage.py test"""
+from datetime import datetime, timezone
+
 from django.test import SimpleTestCase
 
-from .risk import Risk, checkpoint_risk, rain_risk, recommend, snow_risk, summarise, wind_risk
+from . import services
+from .risk import (Risk, checkpoint_risk, intensity, rain_risk, recommend, snow_risk,
+                   summarise, wind_risk)
 
 
 class ThresholdTests(SimpleTestCase):
@@ -95,4 +99,99 @@ class SummariseTests(SimpleTestCase):
         self.assertEqual(s.severe_miles, 25)
         self.assertEqual(s.high_miles, 10)
         self.assertEqual(s.no_travel_miles, 0)
+        self.assertEqual((s.low_miles, s.moderate_miles), (25, 0))
         self.assertAlmostEqual(s.average_risk, (0 + 75 + 20) / 60, places=3)
+
+
+T0 = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+# Straight line along the equator: 1 degree of longitude ~= 69.09 miles.
+LINE = [(0.0, 0.0), (0.0, 0.25), (0.0, 0.5), (0.0, 0.75), (0.0, 1.0)]
+LINE_MILES = services._haversine_miles(LINE[0], LINE[-1])
+
+
+class MidpointWeightingTests(SimpleTestCase):
+    def test_each_checkpoint_gets_half_of_each_neighbouring_gap(self):
+        cps = services.sample_checkpoints(LINE, 25, T0, 3600, LINE_MILES)
+        self.assertEqual([cp["distance_miles"] for cp in cps], [0, 25, 50, round(LINE_MILES, 1)])
+        tail = LINE_MILES - 50
+        expected = [12.5, 25, (25 + tail) / 2, tail / 2]
+        for cp, w in zip(cps, expected):
+            self.assertAlmostEqual(cp["segment_miles"], w, places=1)
+        self.assertAlmostEqual(sum(cp["segment_miles"] for cp in cps), LINE_MILES, places=1)
+
+
+class AnnotationEtaTests(SimpleTestCase):
+    def _route(self, legs, n_coords, duration):
+        return {
+            "duration": duration,
+            "geometry": {"coordinates": [[lng, lat] for lat, lng in LINE[:n_coords]]},
+            "legs": [{"annotation": {"duration": d}} for d in legs],
+        }
+
+    def test_legs_concatenate_into_cumulative_vertex_seconds(self):
+        route = self._route([[100, 200], [300, 400]], 5, 1000)
+        self.assertEqual(services.vertex_seconds(route), [0, 100, 300, 600, 1000])
+
+    def test_mismatched_lengths_fall_back(self):
+        self.assertIsNone(services.vertex_seconds(self._route([[100, 200]], 5, 300)))
+
+    def test_eta_interpolated_from_segment_durations(self):
+        secs = [0, 100, 300, 600, 1000]  # uneven speeds per quarter of the line
+        quarter = LINE_MILES / 4
+        cps = services.sample_checkpoints(LINE, 10, T0, 1000, LINE_MILES, secs)
+        for cp in cps:
+            d = cp["distance_miles"]
+            i = min(int(d // quarter), 3)
+            frac = (d - i * quarter) / quarter
+            expected = secs[i] + frac * (secs[i + 1] - secs[i])
+            self.assertAlmostEqual((cp["eta"] - T0).total_seconds(), expected, delta=2)
+        self.assertEqual((cps[-1]["eta"] - T0).total_seconds(), 1000)
+
+
+class WeatherAtTests(SimpleTestCase):
+    BY_HOUR = {"2026-01-01T12:00": (1, 0, 0), "2026-01-01T13:00": (2, 0, 0),
+               "2026-01-01T14:00": (3, 0, 0)}
+
+    def test_uses_bucket_containing_eta(self):
+        at = lambda h, m: services.weather_at(self.BY_HOUR, T0.replace(hour=h, minute=m))
+        self.assertEqual(at(12, 0)[0], 1)   # exact hour keeps its own bucket
+        self.assertEqual(at(12, 1)[0], 2)   # 12:01 falls in the 12:00-13:00 bucket
+        self.assertEqual(at(12, 59)[0], 2)
+        self.assertEqual(at(13, 30)[0], 3)
+        self.assertEqual(at(18, 0)[0], 3)   # clamped to forecast range
+
+
+class IntensityTests(SimpleTestCase):
+    def test_continuous_and_clamped(self):
+        self.assertEqual(intensity(0, 0, 0, Risk.LOW), 0)
+        self.assertEqual(intensity(11, 0, 0, Risk.LOW), 0.11)
+        self.assertEqual(intensity(5, 0.3, 0.6, Risk.HIGH), 0.55)  # rain 0.3 is 1/5 into High
+        self.assertEqual(intensity(5, 0, 0.9, Risk.MODERATE), 0.45)
+        self.assertLess(intensity(24.9, 0.09, 0.49, Risk.LOW), 0.25)  # Low stays in the Low band
+        self.assertEqual(intensity(80, 0, 0, Risk.NO_TRAVEL), 1.0)
+
+    def test_load_escalation_raises_floor(self):
+        risk = checkpoint_risk(36, 0, 0, 45_000)  # Severe via load rule
+        self.assertEqual(intensity(36, 0, 0, risk), 0.75)
+
+
+class WeatherCacheTests(SimpleTestCase):
+    def test_points_in_same_cell_share_one_upstream_location(self):
+        from datetime import datetime, timezone
+        from unittest import mock
+
+        from . import services
+
+        services._WEATHER_CACHE.clear()
+        hourly = {"time": ["2026-01-01T00:00"], "wind_speed_10m": [30],
+                  "rain": [0.1], "showers": [0.05], "snowfall": [0]}
+        resp = mock.Mock(status_code=200)
+        resp.json.return_value = [{"hourly": hourly}]
+        t = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        with mock.patch.object(services.requests, "get", return_value=resp) as get:
+            out = services.fetch_hourly_weather([(41.01, -87.02), (41.04, -87.03)], t, t)
+            services.fetch_hourly_weather([(41.0, -87.0)], t, t)  # cached
+        self.assertEqual(get.call_count, 1)
+        self.assertEqual(get.call_args.kwargs["params"]["latitude"], "41.0")
+        self.assertEqual(out[0], out[1])
+        self.assertAlmostEqual(out[0]["2026-01-01T00:00"][1], 0.15)

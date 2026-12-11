@@ -87,6 +87,32 @@ def checkpoint_risk(
     return risk
 
 
+# Class boundaries (Low/Moderate/High/Severe/No-Travel starts) per condition.
+_BREAKS = {"wind": (0, 25, 35, 45, 55), "rain": (0, 0.10, 0.25, 0.50, 1.00), "snow": (0, 0.5, 1.0, 2.0, 3.0)}
+
+
+def _scaled(value: float, breaks: tuple) -> float:
+    """Piecewise-linear 0..1 where each risk class spans a quarter, so the
+    heatmap's colour bands line up with the spec's classes."""
+    for k in range(4):
+        if value < breaks[k + 1]:
+            return (k + (value - breaks[k]) / (breaks[k + 1] - breaks[k])) / 4
+    return 1.0
+
+
+def intensity(wind_mph: float, rain_in_per_hr: float, snow_in_per_hr: float, risk: Risk) -> float:
+    """Continuous 0..1 severity for the heatmap, so weather variation shows
+    even within the Low class (always < 0.25 while Low). Never below the
+    (load-adjusted) class / 4."""
+    raw = max(
+        _scaled(wind_mph, _BREAKS["wind"]),
+        _scaled(rain_in_per_hr, _BREAKS["rain"]),
+        _scaled(snow_in_per_hr, _BREAKS["snow"]),
+        int(risk) / 4,
+    )
+    return round(min(raw, 1.0), 3)  # 3 dp so e.g. 0.249 (still Low) never rounds into Moderate
+
+
 @dataclass
 class RouteSummary:
     no_travel_miles: float
@@ -94,6 +120,8 @@ class RouteSummary:
     high_miles: float
     average_risk: float  # distance-weighted mean of checkpoint risk scores
     duration_seconds: float
+    low_miles: float = 0.0
+    moderate_miles: float = 0.0
 
     def ranking_key(self) -> tuple:
         """Spec preference order: fewest Severe miles, fewest High miles,
@@ -129,6 +157,8 @@ def summarise(checkpoints: list[dict], duration_seconds: float) -> RouteSummary:
         high_miles=round(miles[Risk.HIGH], 1),
         average_risk=round(weighted / total, 3) if total else 0.0,
         duration_seconds=duration_seconds,
+        low_miles=round(miles[Risk.LOW], 1),
+        moderate_miles=round(miles[Risk.MODERATE], 1),
     )
 
 

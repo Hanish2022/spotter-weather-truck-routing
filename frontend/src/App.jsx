@@ -1,12 +1,21 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import MapView from './MapView.jsx';
-import { fetchPlan, RISK_COLORS, fmtDuration, fmtDateTime, fmtTime } from './api.js';
+import { fetchPlan, RISK_COLORS, fmtDuration, fmtTime } from './api.js';
 
 const PRESETS = [
   { label: 'Chicago → St. Louis', origin: 'Chicago, IL', destination: 'St. Louis, MO' },
   { label: 'Denver → Kansas City', origin: 'Denver, CO', destination: 'Kansas City, MO' },
   { label: 'Minneapolis → Chicago', origin: 'Minneapolis, MN', destination: 'Chicago, IL' },
   { label: 'Seattle → Portland', origin: 'Seattle, WA', destination: 'Portland, OR' },
+];
+
+// Recommendation order (backend ranks No-Travel miles ahead of the spec's list).
+const CRITERIA = [
+  { name: 'no-travel mi', get: (r) => r.summary.no_travel_miles, show: String },
+  { name: 'severe mi', get: (r) => r.summary.severe_miles, show: String },
+  { name: 'high mi', get: (r) => r.summary.high_miles, show: String },
+  { name: 'avg risk', get: (r) => r.summary.average_risk, show: (v) => v.toFixed(2) },
+  { name: 'drive time', get: (r) => r.duration_hours, show: fmtDuration },
 ];
 
 function defaultDeparture() {
@@ -16,17 +25,129 @@ function defaultDeparture() {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+// Walk the criteria in order, comparing the winner with the routes still tied
+// with it, e.g. "0 severe mi vs 25 on Route B; +1h 10m vs fastest".
 function whyRecommended(plan) {
-  const best = plan.routes[plan.recommended_route_id];
-  const s = best.summary;
+  const best = plan.routes.find((r) => r.recommended) || plan.routes[0];
+  let rivals = plan.routes.filter((r) => r !== best);
+  if (!rivals.length) return `${best.label} is the only route found for this trip.`;
+
+  const tied = [];
+  const wins = [];
+  for (const c of CRITERIA) {
+    if (!rivals.length) break;
+    const v = c.get(best);
+    const beaten = rivals.filter((r) => c.get(r) > v);
+    if (beaten.length) {
+      wins.push(`${c.show(v)} ${c.name} vs ${beaten.map((r) => `${c.show(c.get(r))} on ${r.label}`).join(', ')}`);
+    } else {
+      tied.push(`${c.show(v)} ${c.name}`);
+    }
+    rivals = rivals.filter((r) => c.get(r) === v);
+  }
+
   const parts = [];
-  if (s.no_travel_miles > 0) parts.push(`${s.no_travel_miles} No-Travel mi (fewest available)`);
-  parts.push(`${s.severe_miles} severe mi`);
-  parts.push(`${s.high_miles} high-risk mi`);
-  parts.push(`avg risk ${s.average_risk}`);
-  parts.push(`${fmtDuration(best.duration_hours)} drive`);
-  return `${best.label} wins on the spec order — fewest severe miles, then high miles, ` +
-    `average risk, then time. Its numbers: ${parts.join(' · ')}.`;
+  if (tied.length) parts.push(`ties at ${tied.join(', ')}`);
+  parts.push(...wins);
+  const fastest = plan.routes.reduce((a, r) => (r.duration_hours < a.duration_hours ? r : a));
+  const extra = best.duration_hours - fastest.duration_hours;
+  if (extra > 0.01) parts.push(`+${fmtDuration(extra)} vs fastest (${fastest.label})`);
+  return `${best.label}: ${parts.join('; ')}.`;
+}
+
+// Miles per risk band; older payloads lack low/moderate, so lump the remainder.
+function riskBands(route) {
+  const s = route.summary;
+  const lower = s.low_miles == null
+    ? [['Low–Moderate', RISK_COLORS.Low,
+      Math.max(0, route.distance_miles - s.high_miles - s.severe_miles - s.no_travel_miles)]]
+    : [['Low', RISK_COLORS.Low, s.low_miles], ['Moderate', RISK_COLORS.Moderate, s.moderate_miles]];
+  return [
+    ...lower,
+    ['High', RISK_COLORS.High, s.high_miles],
+    ['Severe', RISK_COLORS.Severe, s.severe_miles],
+    ['No Travel', RISK_COLORS['No Travel'], s.no_travel_miles],
+  ];
+}
+
+function Recommendation({ plan }) {
+  const best = plan.routes.find((r) => r.recommended) || plan.routes[0];
+  return (
+    <div className="hero">
+      <div className="hero-kicker">Recommended route</div>
+      <div className="hero-title">
+        {best.label}
+        <span className="pill" style={{ background: RISK_COLORS[best.summary.max_risk] }}>max {best.summary.max_risk}</span>
+      </div>
+      <div className="hero-stats">
+        <div><b>{fmtDuration(best.duration_hours)}</b><span>drive</span></div>
+        <div><b>{Math.round(best.distance_miles)} mi</b><span>distance</span></div>
+        <div><b>{fmtTime(best.eta)}</b><span>arrive</span></div>
+      </div>
+      <p className="hero-why">{whyRecommended(plan)}</p>
+    </div>
+  );
+}
+
+function RouteCard({ route, selected, onSelect }) {
+  const bands = riskBands(route);
+  const total = bands.reduce((sum, [, , mi]) => sum + mi, 0) || 1;
+  const nonZero = bands.filter(([, , mi]) => mi > 0);
+  const breakdown = nonZero.map(([name, , mi]) => `${Math.round(mi)} ${name.toLowerCase()}`).join(' · ');
+  return (
+    <button
+      type="button" aria-pressed={selected}
+      className={`card ${selected ? 'selected' : ''}`}
+      onClick={() => onSelect(route.id)}
+    >
+      <div className="card-head">
+        <strong>{route.label}</strong>
+        {route.recommended && <span className="badge">★ Recommended</span>}
+        <span className="pill max-risk" style={{ background: RISK_COLORS[route.summary.max_risk] }}>
+          max {route.summary.max_risk}
+        </span>
+      </div>
+      <div className="card-stats">
+        <span>{route.distance_miles} mi</span>
+        <span>{fmtDuration(route.duration_hours)}</span>
+        <span>ETA {fmtTime(route.eta)}</span>
+      </div>
+      <div className="risk-bar" role="img" aria-label={`Miles by risk: ${breakdown}`}>
+        {nonZero.map(([name, color, mi]) => (
+          <i key={name} title={`${name}: ${mi} mi`} style={{ width: `${(mi / total) * 100}%`, background: color }} />
+        ))}
+      </div>
+      <div className="card-sub">{breakdown} mi · avg risk {route.summary.average_risk.toFixed(2)}</div>
+      <div className="card-sub muted">{route.source} · {route.checkpoints.length} checkpoints</div>
+    </button>
+  );
+}
+
+function CheckpointTable({ route, activeIndex, onFocus }) {
+  return (
+    <div className="table-wrap">
+      <h2>{route.label} checkpoints <span className="muted">· click a row to show it on the map</span></h2>
+      <div className="table-scroll">
+        <table>
+          <thead>
+            <tr><th>Mile</th><th>ETA</th><th>Wind mph</th><th>Rain in/h</th><th>Snow in/h</th><th>Risk</th></tr>
+          </thead>
+          <tbody>
+            {route.checkpoints.map((cp, i) => (
+              <tr key={i} className={i === activeIndex ? 'active' : ''} onClick={() => onFocus(i)}>
+                <td><button type="button" className="row-link" aria-label={`Show mile ${cp.distance_miles} on map`}>{cp.distance_miles}</button></td>
+                <td>{fmtTime(cp.eta)}</td>
+                <td>{cp.wind_mph}</td>
+                <td>{cp.rain_in_hr}</td>
+                <td>{cp.snow_in_hr}</td>
+                <td><span className="pill" style={{ background: RISK_COLORS[cp.risk] }}>{cp.risk}</span></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
 }
 
 export default function App() {
@@ -37,17 +158,13 @@ export default function App() {
   const [spacing, setSpacing] = useState(25);
   const [plan, setPlan] = useState(null);
   const [selectedId, setSelectedId] = useState(0);
+  const [focus, setFocus] = useState(null); // { index } of a checkpoint to fly to
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-  const [showHeat, setShowHeat] = useState(true);
-  const [heatHour, setHeatHour] = useState(0);
-  const [playing, setPlaying] = useState(false);
-  const playRef = useRef(null);
 
   const runPlan = useCallback(async (overrides = {}) => {
     setLoading(true);
     setError('');
-    setPlaying(false);
     try {
       const data = await fetchPlan({
         origin, destination,
@@ -58,7 +175,7 @@ export default function App() {
       });
       setPlan(data);
       setSelectedId(data.recommended_route_id);
-      setHeatHour(0);
+      setFocus(null);
     } catch (err) {
       setError(err.message);
     } finally {
@@ -76,29 +193,12 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Heatmap playback — pure client-side frame swaps.
-  useEffect(() => {
-    if (!playing) return undefined;
-    playRef.current = setInterval(() => {
-      setHeatHour((h) => {
-        if (h >= 48) {
-          setPlaying(false);
-          return 48;
-        }
-        return h + 1;
-      });
-    }, 220);
-    return () => clearInterval(playRef.current);
-  }, [playing]);
+  const selectRoute = useCallback((id) => {
+    setSelectedId(id);
+    setFocus(null);
+  }, []);
 
-  const selected = useMemo(
-    () => plan?.routes.find((r) => r.id === selectedId) || plan?.routes[0],
-    [plan, selectedId],
-  );
-
-  const heatTime = plan
-    ? new Date(new Date(plan.heatmap.start).getTime() + heatHour * 3600 * 1000)
-    : null;
+  const selected = plan && (plan.routes.find((r) => r.id === selectedId) || plan.routes[0]);
 
   const applyPreset = (preset) => {
     setOrigin(preset.origin);
@@ -109,11 +209,14 @@ export default function App() {
   return (
     <div className="app">
       <header className="header">
-        <div>
-          <h1>Weather-Aware Truck Routing</h1>
-          <p>Pick the safest route for your load — weather sampled along the way, at the time you'll actually be there.</p>
+        <div className="brand">
+          <span className="logo" aria-hidden="true">⛟</span>
+          <div>
+            <h1>Weather-Aware Truck Routing</h1>
+            <p>Safest route for your load, using the forecast at the hour you reach each checkpoint.</p>
+          </div>
         </div>
-        <div className="legend">
+        <div className="legend" aria-label="Route risk legend">
           {Object.entries(RISK_COLORS).map(([label, color]) => (
             <span key={label}><i style={{ background: color }} />{label}</span>
           ))}
@@ -121,17 +224,20 @@ export default function App() {
       </header>
 
       <main className="layout">
-        <section className="panel">
-          <form
-            className="form"
-            onSubmit={(e) => { e.preventDefault(); runPlan(); }}
-          >
-            <label>Origin
-              <input value={origin} onChange={(e) => setOrigin(e.target.value)} required placeholder="City, ST" />
-            </label>
-            <label>Destination
-              <input value={destination} onChange={(e) => setDestination(e.target.value)} required placeholder="City, ST" />
-            </label>
+        <section className="panel" aria-busy={loading}>
+          <form className="form" onSubmit={(e) => { e.preventDefault(); runPlan(); }}>
+            <div className="od">
+              <label>Origin
+                <input value={origin} onChange={(e) => setOrigin(e.target.value)} required placeholder="City, ST" />
+              </label>
+              <label>Destination
+                <input value={destination} onChange={(e) => setDestination(e.target.value)} required placeholder="City, ST" />
+              </label>
+              <button
+                type="button" className="swap" title="Swap origin and destination" aria-label="Swap origin and destination"
+                onClick={() => { setOrigin(destination); setDestination(origin); }}
+              >⇅</button>
+            </div>
             <div className="form-row">
               <label>Departure
                 <input type="datetime-local" value={departure} onChange={(e) => setDeparture(e.target.value)} required />
@@ -159,115 +265,50 @@ export default function App() {
             </div>
           </form>
 
-          {error && <div className="error" role="alert">{error}</div>}
-          {loading && (
-            <div className="loading">
-              <div className="spinner" />
-              Routing 3 options, sampling weather at every checkpoint…
+          {error && <div className="alert error" role="alert">{error}</div>}
+
+          {!plan && loading && (
+            <div className="cards" aria-hidden="true">
+              {[0, 1, 2].map((i) => <div key={i} className="card skeleton" />)}
             </div>
           )}
 
-          {plan && !loading && (
-            <>
-              <div className="why">{whyRecommended(plan)}</div>
-              <div className="cards">
-                {plan.routes.map((route) => (
-                  <button
-                    key={route.id}
-                    type="button"
-                    className={`card ${route.id === selectedId ? 'selected' : ''}`}
-                    onClick={() => setSelectedId(route.id)}
-                  >
-                    <div className="card-head">
-                      <strong>{route.label}</strong>
-                      {route.recommended && <span className="badge">Recommended</span>}
-                      <span className="max-risk" style={{ background: RISK_COLORS[route.summary.max_risk] }}>
-                        max {route.summary.max_risk}
-                      </span>
-                    </div>
-                    <div className="card-stats">
-                      <span>{route.distance_miles} mi</span>
-                      <span>{fmtDuration(route.duration_hours)}</span>
-                      <span>ETA {fmtTime(route.eta)}</span>
-                    </div>
-                    <div className="risk-bar" title="Miles by risk level">
-                      {['no_travel_miles', 'severe_miles', 'high_miles'].map((key, i) => {
-                        const pct = (route.summary[key] / route.distance_miles) * 100;
-                        const colors = [RISK_COLORS['No Travel'], RISK_COLORS.Severe, RISK_COLORS.High];
-                        return pct > 0 ? (
-                          <i key={key} style={{ width: `${Math.max(pct, 1.5)}%`, background: colors[i] }} />
-                        ) : null;
-                      })}
-                    </div>
-                    <div className="card-sub">
-                      {route.summary.no_travel_miles} no-travel · {route.summary.severe_miles} severe ·{' '}
-                      {route.summary.high_miles} high mi · avg risk {route.summary.average_risk}
-                    </div>
-                    <div className="card-sub muted">{route.source} · {route.checkpoints.length} checkpoints</div>
-                  </button>
-                ))}
-              </div>
-
-              {selected && (
-                <div className="table-wrap">
-                  <h2>{selected.label} checkpoints</h2>
-                  <table>
-                    <thead>
-                      <tr><th>Mile</th><th>ETA</th><th>Wind</th><th>Rain</th><th>Snow</th><th>Risk</th></tr>
-                    </thead>
-                    <tbody>
-                      {selected.checkpoints.map((cp, i) => (
-                        <tr key={i}>
-                          <td>{cp.distance_miles}</td>
-                          <td>{fmtTime(cp.eta)}</td>
-                          <td>{cp.wind_mph} mph</td>
-                          <td>{cp.rain_in_hr} in/h</td>
-                          <td>{cp.snow_in_hr} in/h</td>
-                          <td><span className="pill" style={{ background: RISK_COLORS[cp.risk] }}>{cp.risk}</span></td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+          {plan && (
+            <div className={loading ? 'results stale' : 'results'}>
+              {plan.warnings?.length > 0 && (
+                <div className="alert warning" role="alert">
+                  {plan.warnings.map((w) => <div key={w}>{w}</div>)}
                 </div>
               )}
-            </>
+              <Recommendation plan={plan} />
+              <h2 className="section-title">Compare routes</h2>
+              <div className="cards">
+                {plan.routes.map((route) => (
+                  <RouteCard key={route.id} route={route} selected={route.id === selected.id} onSelect={selectRoute} />
+                ))}
+              </div>
+              <CheckpointTable
+                route={selected}
+                activeIndex={focus?.index}
+                onFocus={(index) => setFocus({ index })}
+              />
+            </div>
           )}
+          <p className="footnote">
+            Routing: OSRM · Geocoding: Nominatim · Weather: Open-Meteo hourly forecast.
+            Each checkpoint uses the forecast for your arrival hour; risk follows the
+            spec thresholds and load rules.
+          </p>
         </section>
 
         <section className="map-col">
           <MapView
             plan={plan}
             selectedId={selectedId}
-            onSelectRoute={setSelectedId}
-            showHeat={showHeat}
-            heatHour={heatHour}
+            onSelectRoute={selectRoute}
+            focus={focus}
+            loading={loading}
           />
-          <div className="heatbar">
-            <label className="heat-toggle">
-              <input type="checkbox" checked={showHeat} onChange={(e) => setShowHeat(e.target.checked)} />
-              Weather heatmap
-            </label>
-            <button
-              type="button" className="play" disabled={!plan || !showHeat}
-              onClick={() => { if (heatHour >= 48) setHeatHour(0); setPlaying(!playing); }}
-            >
-              {playing ? 'Pause' : 'Play'}
-            </button>
-            <input
-              type="range" min="0" max="48" step="1" value={heatHour}
-              disabled={!plan || !showHeat}
-              onChange={(e) => { setPlaying(false); setHeatHour(Number(e.target.value)); }}
-              aria-label="Forecast hour"
-            />
-            <span className="heat-time">
-              {heatTime ? `+${heatHour}h · ${fmtDateTime(heatTime.toISOString())}` : '0–48h forecast'}
-            </span>
-          </div>
-          <p className="footnote">
-            Routing: OSRM · Geocoding: Nominatim · Weather: Open-Meteo hourly forecast,
-            converted to mph and in/hr. Checkpoint weather uses your estimated arrival
-            hour at each point; risk follows the spec thresholds and load rules.
-          </p>
         </section>
       </main>
     </div>

@@ -21,8 +21,6 @@ export const RISK_COLORS = {
   'No Travel': '#7c3aed',
 };
 
-export const ROUTE_COLORS = ['#2563eb', '#9333ea', '#0891b2'];
-
 export function fmtDuration(hours) {
   const h = Math.floor(hours);
   const m = Math.round((hours - h) * 60);
@@ -38,6 +36,6 @@ export function fmtDateTime(iso) {
 
 export function fmtTime(iso) {
   return new Date(iso).toLocaleString(undefined, {
-    month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+    weekday: 'short', hour: 'numeric', minute: '2-digit',
   });
 }

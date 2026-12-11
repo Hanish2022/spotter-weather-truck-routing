@@ -12,11 +12,12 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 
 from . import services
-from .risk import Risk, checkpoint_risk, recommend, summarise
+from .risk import Risk, checkpoint_risk, intensity, recommend, summarise
 
 ALLOWED_SPACING = (10, 25, 50)
 HEATMAP_HOURS = 48
-MAX_HEATMAP_POINTS = 220
+MAX_HEATMAP_POINTS = 300
+MAX_LOAD_LB = 120_000
 
 
 def health(_request):
@@ -56,8 +57,12 @@ def plan(request):
         spacing = float(payload.get("spacing_miles", 25))
         if spacing not in ALLOWED_SPACING:
             raise ValueError("spacing_miles must be one of 10, 25, 50.")
-        if load_lb < 0:
-            raise ValueError("load_lb cannot be negative.")
+        if not 0 <= load_lb <= MAX_LOAD_LB:
+            raise ValueError(f"load_lb must be between 0 and {MAX_LOAD_LB:,}.")
+        if services._haversine_miles(
+            (origin["lat"], origin["lng"]), (destination["lat"], destination["lng"])
+        ) < 0.5:
+            raise ValueError("Origin and destination resolve to the same location.")
         now = datetime.now(timezone.utc)
         if departure > now + timedelta(days=15):
             raise ValueError(
@@ -82,11 +87,12 @@ def plan(request):
     # Build checkpoints per route, then fetch weather for every unique
     # checkpoint + heatmap point in batched calls.
     routes = []
-    for raw in raw_routes:
-        geometry = services._geometry_latlng(raw)
+    geometries = [services._geometry_latlng(raw) for raw in raw_routes]
+    for raw, geometry in zip(raw_routes, geometries):
         total_miles = raw["distance"] * services.MILES_PER_METER
         checkpoints = services.sample_checkpoints(
-            geometry, spacing, departure, raw["duration"], total_miles
+            geometry, spacing, departure, raw["duration"], total_miles,
+            services.vertex_seconds(raw),
         )
         routes.append(
             {
@@ -98,19 +104,9 @@ def plan(request):
             }
         )
 
-    # Heatmap grid: checkpoints of all routes (deduped to ~0.05° cells),
-    # capped so the payload stays light; slider data is per-hour risk.
-    heat_points: list[tuple[float, float]] = []
-    seen_cells = set()
-    for route in routes:
-        for cp in route["checkpoints"]:
-            cell = (round(cp["lat"] / 0.05), round(cp["lng"] / 0.05))
-            if cell not in seen_cells:
-                seen_cells.add(cell)
-                heat_points.append((cp["lat"], cp["lng"]))
-    if len(heat_points) > MAX_HEATMAP_POINTS:
-        stride = len(heat_points) / MAX_HEATMAP_POINTS
-        heat_points = [heat_points[int(i * stride)] for i in range(MAX_HEATMAP_POINTS)]
+    # Heatmap grid: a corridor around all routes (on-route plus lateral
+    # offsets), capped so the payload stays light; slider data is per-hour.
+    heat_points = services.corridor_points(geometries, cap=MAX_HEATMAP_POINTS)
 
     checkpoint_points = [
         (cp["lat"], cp["lng"]) for route in routes for cp in route["checkpoints"]
@@ -123,10 +119,13 @@ def plan(request):
         weather = services.fetch_hourly_weather(
             checkpoint_points + heat_points, departure, weather_end
         )
-    except requests.RequestException:
+    except requests.RequestException as exc:
+        rate_limited = getattr(exc.response, "status_code", None) == 429
         return JsonResponse(
-            {"error": "Weather service (Open-Meteo) is unreachable. Try again shortly."},
-            status=502,
+            {"error": "Weather service rate limit reached; please retry in about a minute."
+             if rate_limited else
+             "Weather service (Open-Meteo) is unreachable. Try again shortly."},
+            status=503 if rate_limited else 502,
         )
     checkpoint_weather = weather[: len(checkpoint_points)]
     heat_weather = weather[len(checkpoint_points) :]
@@ -153,10 +152,18 @@ def plan(request):
         summaries.append(summarise(scored, route["duration_seconds"]))
 
     best = recommend(summaries)
+    warnings = []
+    if summaries[best].no_travel_miles > 0:
+        warnings.append(
+            "Recommended route still crosses No-Travel conditions — consider delaying departure."
+        )
+    if len(routes) < 3:
+        warnings.append(f"Only {len(routes)} distinct route(s) found for this trip.")
 
     out_routes = []
     for i, (route, summary) in enumerate(zip(routes, summaries)):
         eta = departure + timedelta(seconds=route["duration_seconds"])
+        geometry = route["geometry"]
         out_routes.append(
             {
                 "id": i,
@@ -168,6 +175,8 @@ def plan(request):
                 "eta": eta.isoformat(),
                 "geometry": route["geometry"],
                 "summary": {
+                    "low_miles": summary.low_miles,
+                    "moderate_miles": summary.moderate_miles,
                     "no_travel_miles": summary.no_travel_miles,
                     "severe_miles": summary.severe_miles,
                     "high_miles": summary.high_miles,
@@ -181,6 +190,12 @@ def plan(request):
                         "lat": cp["lat"],
                         "lng": cp["lng"],
                         "distance_miles": cp["distance_miles"],
+                        "segment_miles": cp["segment_miles"],
+                        "geometry_index": min(
+                            range(len(geometry)),
+                            key=lambda j: (geometry[j][0] - cp["lat"]) ** 2
+                            + (geometry[j][1] - cp["lng"]) ** 2,
+                        ),
                         "eta": cp["eta"].isoformat(),
                         "wind_mph": cp["wind_mph"],
                         "rain_in_hr": cp["rain_in_hr"],
@@ -195,13 +210,22 @@ def plan(request):
 
     heatmap = []
     for (lat, lng), by_hour in zip(heat_points, heat_weather):
-        hourly_risk = []
+        hourly_risk, hourly_intensity = [], []
         for h in range(HEATMAP_HOURS + 1):
             wind, rain, snow = services.weather_at(
                 by_hour, departure + timedelta(hours=h)
             )
-            hourly_risk.append(int(checkpoint_risk(wind, rain, snow, load_lb)))
-        heatmap.append({"lat": lat, "lng": lng, "hourly_risk": hourly_risk})
+            risk = checkpoint_risk(wind, rain, snow, load_lb)
+            hourly_risk.append(int(risk))
+            hourly_intensity.append(intensity(wind, rain, snow, risk))
+        heatmap.append(
+            {
+                "lat": lat,
+                "lng": lng,
+                "hourly_risk": hourly_risk,
+                "hourly_intensity": hourly_intensity,
+            }
+        )
 
     return JsonResponse(
         {
@@ -212,6 +236,7 @@ def plan(request):
             "spacing_miles": spacing,
             "routes": out_routes,
             "recommended_route_id": best,
+            "warnings": warnings,
             "heatmap": {
                 "hours": HEATMAP_HOURS,
                 "start": departure.isoformat(),

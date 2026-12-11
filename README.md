@@ -43,12 +43,15 @@ overstates where a route came from.
 ### Checkpoints & ETAs
 
 The route polyline is walked by cumulative haversine distance, placing a
-checkpoint every 10 / 25 / 50 miles (user's choice, default 25). ETA at a
-checkpoint assumes constant average speed (OSRM duration ÷ distance), which
-the spec allows; segment-level durations would add payload for marginal gain
-on a weather decision. Weather is read for the forecast hour containing the
-ETA — so a checkpoint 6 hours down the road is judged on the weather 6 hours
-from departure, not the weather now.
+checkpoint every 10 / 25 / 50 miles (user's choice, default 25). ETAs come
+from OSRM's per-segment duration annotations (`annotations=duration`, legs
+concatenated for waypoint variants), interpolated along the polyline the same
+way as the checkpoint position — so slow urban stretches and fast interstate
+are reflected. If the annotation count doesn't match the geometry, it falls
+back to constant average speed. Weather is read for the forecast hour
+containing the ETA: Open-Meteo's value at T covers T-1h..T, so an ETA of
+14:20 reads the 15:00 bucket (an exact hour keeps its own). A checkpoint 6
+hours down the road is judged on the weather 6 hours from departure.
 
 ### Risk model (exactly per spec)
 
@@ -62,9 +65,11 @@ Checkpoint risk = worst of the three, then load rules: ≥55 mph wind is
 No Travel for any load; 45–54 mph with load >30,000 lb is No Travel;
 35–44 mph with load >40,000 lb is Severe.
 
-Unit conversions happen at the API boundary: Open-Meteo returns wind in km/h,
-precipitation in mm (preceding hour) and snowfall in cm (preceding hour);
-all are converted to mph and in/hr before classification.
+Open-Meteo is asked for spec units directly (`wind_speed_unit=mph`,
+`precipitation_unit=inch`). Rain rate is `rain + showers`; the generic
+`precipitation` field is deliberately not used because it also includes
+snowfall's water equivalent, which would double-count snow as rain. Snowfall
+is snow depth in inches over the preceding hour.
 
 ### Recommendation
 
@@ -72,24 +77,41 @@ Per spec, in order: **fewest Severe miles → fewest High miles → lowest
 average (distance-weighted) risk → shortest travel time.** One deliberate
 extension, documented in `api/risk.py`: No-Travel miles rank *before* Severe
 miles — a mile the rules say not to drive at all must never be traded against
-merely severe miles. "Miles by risk" weights each checkpoint by the road
-segment it represents, so spacing choices don't distort the comparison.
+merely severe miles. "Miles by risk" uses midpoint weighting: each
+checkpoint represents half the gap to its previous and next checkpoint (ends
+get half their one gap), so weights sum to the route length and spacing
+choices don't distort the comparison. Each checkpoint returns this as
+`segment_miles`. The payload also carries `warnings` (e.g. the recommended
+route still crosses No-Travel conditions, or fewer than 3 routes found).
 
 ### Heatmap
 
-The backend returns risk scores for a deduped grid of corridor points for
-every hour 0–48 after departure (load rules applied). The frontend
+The backend samples a corridor around all routes: points every ~15 miles
+along each route and at ±20 / ±40 miles perpendicular to it, deduped to
+0.15° cells and capped at 300. For every hour 0–48 after departure each
+point carries `hourly_risk` (class 0–4, load rules applied) and
+`hourly_intensity` (0–1, piecewise-linear so each risk class spans a quarter:
+Low < 0.25 ≤ Moderate < 0.5 ≤ High < 0.75 ≤ Severe < 1 = No Travel; never
+below the load-adjusted class), so real weather variation is visible even when
+everything is Low, and the heatmap colours line up with the risk classes. The frontend
 pre-computes 49 `[lat, lng, intensity]` frames once, so sliding or playing
 the forecast is a pure client-side layer swap — no requests, no jank.
 
 ### Performance notes
 
 - One round trip per plan; weather fetched in batched multi-location calls
-  (40 points/request), geocoding LRU-cached.
+  (40 points/request, 4 in parallel), waypoint-variant routes fetched in
+  parallel pairs, geocoding LRU-cached.
 - Route geometry is stride-simplified to ≤900 points for the map payload
   (full geometry stays server-side for checkpoint placement).
-- Typical plan payload ≈ 70 KB; typical latency is dominated by upstreams
-  (OSRM + Open-Meteo), ~3–8 s for a 300-mile corridor at 25-mile spacing.
+- Responses are gzip-compressed (≈300 KB JSON → ≈35 KB on the wire).
+- Weather points are snapped to 0.1° cells (Open-Meteo's own grid
+  resolution), deduped, and cached per cell for 20 minutes; OSRM responses are
+  LRU-cached. A cold Denver → Kansas City plan takes ~8 s (upstream-bound);
+  re-planning the same corridor (e.g. a different load) takes ~1 s.
+- Open-Meteo's free tier counts each location as a call (600/min); the cell
+  dedup + cache keeps a plan to ~300 locations, and a rate-limited request
+  returns 503 with a "retry in a minute" message.
 
 ## Project layout
 
@@ -156,8 +178,8 @@ upstreams. Frontend: `VITE_API_URL` (empty = same origin).
 - **OSRM alternatives are thin** on many corridors; waypoint variants fill
   the gap but can occasionally produce a route no dispatcher would pick.
   They're labelled as variants in the UI.
-- **Constant-speed ETAs** ignore traffic, rest stops, and terrain. Fine for
-  hourly weather granularity.
+- **ETAs use OSRM's free-flow segment durations**: no live traffic or rest
+  stops. Fine for hourly weather granularity.
 - **Surface wind only** (Open-Meteo `wind_speed_10m`); gusts would sharpen
   the load rules but aren't in the spec.
 - **Forecast window**: departures beyond ~15 days are rejected with a clear
