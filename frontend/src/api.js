@@ -43,10 +43,10 @@ export async function fetchPlan(payload) {
 }
 
 export const RISK_COLORS = {
-  Low: '#22c55e',
-  Moderate: '#eab308',
-  High: '#f97316',
-  Severe: '#ef4444',
+  Low: '#16a34a',
+  Moderate: '#ca8a04',
+  High: '#ea580c',
+  Severe: '#dc2626',
   'No Travel': '#7c3aed',
 };
 

@@ -27,12 +27,12 @@ const HEAT_WEIGHT = 0.6;
 const PLAY_STEP_MS = 280;
 const FOCUS_ZOOM = 10;
 
-const FADED_STYLE = { color: '#475569', weight: 4, opacity: 0.55, dashArray: '7 7' };
-const CASING_STYLE = { color: '#0f172a', weight: 10, opacity: 0.6, dashArray: null };
+const FADED_STYLE = { color: '#98a2b3', weight: 4, opacity: 0.9, dashArray: '7 7' };
+const CASING_STYLE = { color: '#1e3a8a', weight: 10, opacity: 0.35, dashArray: null };
 
 function popupHtml(cp) {
   return `<div class="cp-popup">
-    <strong style="color:${RISK_COLORS[cp.risk]}">${cp.risk} risk</strong>
+    <span class="pill risk-${cp.risk.toLowerCase().replace(/\s+/g, '-')}">${cp.risk} risk</span>
     <span>Mile ${cp.distance_miles} · ETA ${fmtTime(cp.eta)}</span>
     <span>Wind ${cp.wind_mph} mph</span>
     <span>Rain ${cp.rain_in_hr} in/hr · Snow ${cp.snow_in_hr} in/hr</span>
@@ -152,7 +152,7 @@ export default function MapView({ plan, selectedId, onSelectRoute, focus, loadin
 
     [[plan.origin, 'Origin'], [plan.destination, 'Destination']].forEach(([place, kind]) => {
       L.circleMarker([place.lat, place.lng], {
-        renderer: map.cpRenderer, radius: 7, color: '#0f172a', weight: 3, fillColor: '#fff', fillOpacity: 1,
+        renderer: map.cpRenderer, radius: 7, color: '#101828', weight: 3, fillColor: '#fff', fillOpacity: 1,
       }).bindTooltip(`${kind}: ${place.name}`).addTo(group);
     });
 

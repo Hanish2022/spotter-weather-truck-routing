@@ -70,6 +70,9 @@ function riskBands(route) {
   ];
 }
 
+// Tinted pill classes (styles.css) keyed by risk class, e.g. "No Travel" -> "risk-no-travel".
+const riskPill = (risk) => `pill risk-${String(risk).toLowerCase().replace(/\s+/g, '-')}`;
+
 function Recommendation({ plan }) {
   const best = plan.routes.find((r) => r.recommended) || plan.routes[0];
   return (
@@ -77,7 +80,7 @@ function Recommendation({ plan }) {
       <div className="hero-kicker">Recommended route</div>
       <div className="hero-title">
         {best.label}
-        <span className="pill" style={{ background: RISK_COLORS[best.summary.max_risk] }}>max {best.summary.max_risk}</span>
+        <span className={riskPill(best.summary.max_risk)}>max {best.summary.max_risk}</span>
       </div>
       <div className="hero-stats">
         <div><b>{fmtDuration(best.duration_hours)}</b><span>drive</span></div>
@@ -103,7 +106,7 @@ function RouteCard({ route, selected, onSelect }) {
       <div className="card-head">
         <strong>{route.label}</strong>
         {route.recommended && <span className="badge">★ Recommended</span>}
-        <span className="pill max-risk" style={{ background: RISK_COLORS[route.summary.max_risk] }}>
+        <span className={`${riskPill(route.summary.max_risk)} max-risk`}>
           max {route.summary.max_risk}
         </span>
       </div>
@@ -140,7 +143,7 @@ function CheckpointTable({ route, activeIndex, onFocus }) {
                 <td>{cp.wind_mph}</td>
                 <td>{cp.rain_in_hr}</td>
                 <td>{cp.snow_in_hr}</td>
-                <td><span className="pill" style={{ background: RISK_COLORS[cp.risk] }}>{cp.risk}</span></td>
+                <td><span className={riskPill(cp.risk)}>{cp.risk}</span></td>
               </tr>
             ))}
           </tbody>
@@ -210,7 +213,12 @@ export default function App() {
     <div className="app">
       <header className="header">
         <div className="brand">
-          <span className="logo" aria-hidden="true">⛟</span>
+          <span className="logo" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M2 6.5h11v9.5H2z" /><path d="M13 9.5h4.5l3.5 3.5v3H13z" />
+              <circle cx="6.5" cy="17.5" r="1.8" fill="currentColor" /><circle cx="17" cy="17.5" r="1.8" fill="currentColor" />
+            </svg>
+          </span>
           <div>
             <h1>Weather-Aware Truck Routing</h1>
             <p>Safest route for your load, using the forecast at the hour you reach each checkpoint.</p>
